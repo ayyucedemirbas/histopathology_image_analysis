@@ -18,7 +18,7 @@ DATA_DIR = '/kaggle/input/breast-histopathology-images/'
 IMG_SIZE = (224, 224)
 BATCH_SIZE = 16
 EPOCHS = 10
-LEARNING_RATE = 0.0005
+LEARNING_RATE = 0.0001
 DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
 print(f"Using device: {DEVICE}")
@@ -43,7 +43,6 @@ class HistopathologyDataset(Dataset):
         return image, torch.tensor(label, dtype=torch.float32)
 
 def load_data():
-    print("Loading and preparing dataset...")
     all_image_paths = glob.glob(DATA_DIR + '**/*.png', recursive=True)
     
     if not all_image_paths:
@@ -52,11 +51,11 @@ def load_data():
     image_df = pd.DataFrame({'path': all_image_paths})
     image_df['binary_label'] = image_df['path'].apply(lambda x: int(x.split('/')[-2]))
     
-    image_df = image_df.sample(n=555048, random_state=42)
+    image_df = image_df.sample(n=len(image_df), random_state=42)
     
     return image_df
 
-def create_dataloaders(df):
+def create_dataloaders(df):   
     train_df, val_df = train_test_split(
         df, test_size=0.2, random_state=42, stratify=df['binary_label']
     )
@@ -97,8 +96,7 @@ def create_dataloaders(df):
     
     return train_loader, val_loader, val_df
 
-
-class SqueezeExcitation(nn.Module):   
+class SqueezeExcitation(nn.Module):
     def __init__(self, channels, reduction=16):
         super(SqueezeExcitation, self).__init__()
         self.squeeze = nn.AdaptiveAvgPool2d(1)
@@ -115,7 +113,7 @@ class SqueezeExcitation(nn.Module):
         y = self.excitation(y).view(b, c, 1, 1)
         return x * y.expand_as(x)
 
-class SpatialAttention(nn.Module): 
+class SpatialAttention(nn.Module):  
     def __init__(self, kernel_size=7):
         super(SpatialAttention, self).__init__()
         self.conv = nn.Conv2d(2, 1, kernel_size=kernel_size, padding=kernel_size//2)
@@ -128,7 +126,7 @@ class SpatialAttention(nn.Module):
         attention = self.conv(attention)
         return x * self.sigmoid(attention)
 
-class CBAM(nn.Module):
+class CBAM(nn.Module): 
     def __init__(self, channels, reduction=16):
         super(CBAM, self).__init__()
         self.channel_attention = SqueezeExcitation(channels, reduction)
@@ -139,7 +137,7 @@ class CBAM(nn.Module):
         x = self.spatial_attention(x)
         return x
 
-class MultiScaleBlock(nn.Module):    
+class MultiScaleBlock(nn.Module):  
     def __init__(self, in_channels, out_channels):
         super(MultiScaleBlock, self).__init__()
         
@@ -175,8 +173,7 @@ class MultiScaleBlock(nn.Module):
         out = self.cbam(out)
         return out
 
-
-class PatchEmbedding(nn.Module):    
+class PatchEmbedding(nn.Module):
     def __init__(self, in_channels, embed_dim, patch_size=2):
         super(PatchEmbedding, self).__init__()
         self.patch_size = patch_size
@@ -184,43 +181,49 @@ class PatchEmbedding(nn.Module):
                                     kernel_size=patch_size, stride=patch_size)
         
     def forward(self, x):
+        # x: [B, C, H, W] -> [B, embed_dim, H/patch_size, W/patch_size]
         x = self.projection(x)
+        # Flatten spatial dimensions: [B, embed_dim, H', W'] -> [B, embed_dim, N]
         B, C, H, W = x.shape
-        x = x.flatten(2)
-        x = x.transpose(1, 2)
+        x = x.flatten(2)  # [B, C, H*W]
+        x = x.transpose(1, 2)  # [B, N, C] where N = H*W
         return x
 
-class MultiHeadSelfAttention(nn.Module):    
+class MultiHeadSelfAttention(nn.Module):
     def __init__(self, embed_dim, num_heads=8, dropout=0.1):
         super(MultiHeadSelfAttention, self).__init__()
         self.embed_dim = embed_dim
         self.num_heads = num_heads
         self.head_dim = embed_dim // num_heads
+        self.scale = self.head_dim ** -0.5
         
         assert self.head_dim * num_heads == embed_dim, "embed_dim must be divisible by num_heads"
         
         self.qkv = nn.Linear(embed_dim, embed_dim * 3)
         self.projection = nn.Linear(embed_dim, embed_dim)
-        self.dropout = nn.Dropout(dropout)
+        self.attn_dropout = nn.Dropout(dropout)
+        self.proj_dropout = nn.Dropout(dropout)
         
     def forward(self, x):
         B, N, C = x.shape
-        
         qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
         qkv = qkv.permute(2, 0, 3, 1, 4)  # [3, B, num_heads, N, head_dim]
         q, k, v = qkv[0], qkv[1], qkv[2]
         
-        attn = (q @ k.transpose(-2, -1)) * (self.head_dim ** -0.5)
+        attn = (q @ k.transpose(-2, -1)) * self.scale
+
+        attn = torch.clamp(attn, min=-50, max=50)
+        
         attn = F.softmax(attn, dim=-1)
-        attn = self.dropout(attn)
+        attn = self.attn_dropout(attn)
         
         x = (attn @ v).transpose(1, 2).reshape(B, N, C)
         x = self.projection(x)
-        x = self.dropout(x)
+        x = self.proj_dropout(x)
         
         return x
 
-class FeedForward(nn.Module):    
+class FeedForward(nn.Module):
     def __init__(self, embed_dim, hidden_dim, dropout=0.1):
         super(FeedForward, self).__init__()
         self.net = nn.Sequential(
@@ -234,12 +237,12 @@ class FeedForward(nn.Module):
     def forward(self, x):
         return self.net(x)
 
-class TransformerBlock(nn.Module):    
+class TransformerBlock(nn.Module): 
     def __init__(self, embed_dim, num_heads=8, mlp_ratio=4, dropout=0.1):
         super(TransformerBlock, self).__init__()
-        self.norm1 = nn.LayerNorm(embed_dim)
+        self.norm1 = nn.LayerNorm(embed_dim, eps=1e-6)
         self.attn = MultiHeadSelfAttention(embed_dim, num_heads, dropout)
-        self.norm2 = nn.LayerNorm(embed_dim)
+        self.norm2 = nn.LayerNorm(embed_dim, eps=1e-6)
         self.mlp = FeedForward(embed_dim, int(embed_dim * mlp_ratio), dropout)
         
     def forward(self, x):
@@ -247,8 +250,7 @@ class TransformerBlock(nn.Module):
         x = x + self.mlp(self.norm2(x))
         return x
 
-
-class HybridHistoPathNet(nn.Module): 
+class HybridHistoPathNet(nn.Module):   
     def __init__(self, num_classes=1, embed_dim=384, num_heads=8, depth=4):
         super(HybridHistoPathNet, self).__init__()
         
@@ -266,19 +268,19 @@ class HybridHistoPathNet(nn.Module):
         self.pool2 = nn.MaxPool2d(2)
         
         self.multiscale3 = MultiScaleBlock(256, 384)
-        
+
         self.patch_embed = PatchEmbedding(384, embed_dim, patch_size=1)
         
         num_patches = 14 * 14  # 196 patches
         self.pos_embed = nn.Parameter(torch.zeros(1, num_patches, embed_dim))
         self.pos_drop = nn.Dropout(0.1)
-
+        
         self.transformer_blocks = nn.ModuleList([
             TransformerBlock(embed_dim, num_heads, mlp_ratio=4, dropout=0.1)
             for _ in range(depth)
         ])
         
-        self.norm = nn.LayerNorm(embed_dim)
+        self.norm = nn.LayerNorm(embed_dim, eps=1e-6)
 
         self.classifier = nn.Sequential(
             nn.Linear(embed_dim, 256),
@@ -289,7 +291,6 @@ class HybridHistoPathNet(nn.Module):
             nn.Dropout(0.3),
             nn.Linear(128, num_classes)
         )
-        
         self._init_weights()
         
     def _init_weights(self):
@@ -303,6 +304,13 @@ class HybridHistoPathNet(nn.Module):
             elif isinstance(m, nn.LayerNorm):
                 nn.init.constant_(m.bias, 0)
                 nn.init.constant_(m.weight, 1.0)
+            elif isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.constant_(m.weight, 1.0)
+                nn.init.constant_(m.bias, 0)
         
     def forward(self, x):
         x = self.stem(x)  # [B, 64, 56, 56]
@@ -331,12 +339,12 @@ class HybridHistoPathNet(nn.Module):
         
         return x
 
-def train_model(model, train_loader, val_loader, epochs):    
+def train_model(model, train_loader, val_loader, epochs):
     criterion = nn.BCEWithLogitsLoss()
     optimizer = torch.optim.AdamW(model.parameters(), lr=LEARNING_RATE, weight_decay=0.01)
     
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-        optimizer, T_0=3, T_mult=2, eta_min=1e-6
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=epochs, eta_min=1e-6
     )
     
     scaler = torch.cuda.amp.GradScaler()
@@ -345,8 +353,6 @@ def train_model(model, train_loader, val_loader, epochs):
     best_val_acc = 0.0
     
     for epoch in range(epochs):
-        print(f"\nEpoch {epoch+1}/{epochs}")
-
         model.train()
         train_loss = 0.0
         train_correct = 0
@@ -359,9 +365,21 @@ def train_model(model, train_loader, val_loader, epochs):
             
             with torch.cuda.amp.autocast():
                 outputs = model(images).squeeze()
+
+                if outputs.dim() == 0:
+                    outputs = outputs.unsqueeze(0)
+                
                 loss = criterion(outputs, labels)
+                
+                if torch.isnan(loss):
+                    print(f"WARNING: NaN loss detected at batch {batch_idx}, skipping...")
+                    continue
             
             scaler.scale(loss).backward()
+            
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            
             scaler.step(optimizer)
             scaler.update()
             
@@ -387,7 +405,14 @@ def train_model(model, train_loader, val_loader, epochs):
                 
                 with torch.cuda.amp.autocast():
                     outputs = model(images).squeeze()
+                    
+                    if outputs.dim() == 0:
+                        outputs = outputs.unsqueeze(0)
+                    
                     loss = criterion(outputs, labels)
+                    
+                    if torch.isnan(loss):
+                        continue
                 
                 val_loss += loss.item()
                 predictions = (torch.sigmoid(outputs) > 0.5).float()
@@ -407,13 +432,17 @@ def train_model(model, train_loader, val_loader, epochs):
         print(f"\nTrain Loss: {train_loss:.4f} | Train Acc: {train_acc:.2f}%")
         print(f"Val Loss: {val_loss:.4f} | Val Acc: {val_acc:.2f}%")
         print(f"Learning Rate: {optimizer.param_groups[0]['lr']:.6f}")
-
+        
         if val_acc > best_val_acc:
             best_val_acc = val_acc
+        
+        if math.isnan(train_loss) or math.isnan(val_loss):
+            print("ERROR: Training stopped due to NaN loss")
+            break
     
     return history
 
-def evaluate_model(model, val_loader, val_df):  
+def evaluate_model(model, val_loader, val_df):   
     model.eval()
     all_predictions = []
     all_labels = []
@@ -479,6 +508,7 @@ def main():
     print(f"Trainable parameters: {trainable_params:,}")
     print(f"Model size: ~{total_params * 4 / 1024 / 1024:.2f} MB")
     
+
     history = train_model(model, train_loader, val_loader, EPOCHS)
     
     evaluate_model(model, val_loader, val_df)
